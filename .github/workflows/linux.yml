@@ -207,7 +207,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq zstd imagemagick xvfb libgl1-mesa-dri libegl1 libglx-mesa0 mesa-vulkan-drivers libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 > /dev/null
-          D=EnsoEngine-1.2.1-linux-x64
+          D=EnsoEngine-1.2.2-linux-x64
           zstd -dc parts/part-engine/engine.tar.zst | tar -xf -
           mv bin "$D"
           K="$D/5.3/scripts/addons_core/cycles/lib"
@@ -227,7 +227,7 @@ jobs:
 
       - name: Try it
         run: |
-          D=EnsoEngine-1.2.1-linux-x64
+          D=EnsoEngine-1.2.2-linux-x64
           cat > "$RUNNER_TEMP/smoke.py" <<'PY'
           import bpy, os
           print("ENSO VERSION", getattr(bpy.app, "enso_version_string", "?"))
@@ -255,7 +255,7 @@ jobs:
 
       - name: Pack
         run: |
-          D=EnsoEngine-1.2.1-linux-x64
+          D=EnsoEngine-1.2.2-linux-x64
           rm -f "$D"/datatoc "$D"/makesdna "$D"/makesrna "$D"/msgfmt "$D"/shader_tool "$D"/zstd_compress
           rm -f "$D"/blender.desktop "$D"/blender.svg "$D"/blender-symbolic.svg
           cp ci/linux/package/enso-engine.desktop ci/linux/package/README-LINUX.txt "$D"/
@@ -265,7 +265,7 @@ jobs:
           ln -sf blender "$D"/enso-engine
           echo "NEEDS GLIBC $(objdump -T "$D"/blender | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
           echo "NEEDS GLIBCXX $(objdump -T "$D"/blender | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -1)"
-          tar -cf - "$D" | xz -T0 -6 > "$RUNNER_TEMP/EnsoEngine-1.2.1-linux-x64.tar.xz"
+          tar -cf - "$D" | xz -T0 -6 > "$RUNNER_TEMP/EnsoEngine-1.2.2-linux-x64.tar.xz"
           ls -la "$RUNNER_TEMP"
 
       - name: Keep the build
@@ -274,4 +274,4 @@ jobs:
           name: EnsoEngine-linux-x64
           retention-days: 5
           compression-level: 0
-          path: ${{ runner.temp }}/EnsoEngine-1.2.1-linux-x64.tar.xz
+          path: ${{ runner.temp }}/EnsoEngine-1.2.2-linux-x64.tar.xz
