@@ -1482,7 +1482,7 @@ index 3214343c296..4adc03380dc 100644
      "enso_theme",
      "enso_workspaces",
 diff --git a/scripts/startup/bl_operators/enso_face_map.py b/scripts/startup/bl_operators/enso_face_map.py
-index 8cc86a9a8d9..2cadcb38034 100644
+index 8cc86a9a8d9..c1330eb6730 100644
 --- a/scripts/startup/bl_operators/enso_face_map.py
 +++ b/scripts/startup/bl_operators/enso_face_map.py
 @@ -19,6 +19,11 @@ from bpy.types import Operator
@@ -4164,18 +4164,36 @@ index 8cc86a9a8d9..2cadcb38034 100644
              return {'FINISHED'}
          # No Face Shadow node yet: add the whole reading setup to the active material, ready
          # to use, so the map never has to be wired by hand.
-@@ -496,7 +2749,9 @@ class OBJECT_OT_enso_bake_face_map(Operator):
+@@ -492,14 +2745,25 @@ class OBJECT_OT_enso_bake_face_map(Operator):
+             xs = [nd.location.x for nd in tree.nodes] or [0.0]
+             ys = [nd.location.y for nd in tree.nodes] or [0.0]
+             frame = tree.nodes.new("NodeFrame")
+-            frame.label = "Ensō Face Map (use the Shade of Map On The Face Only)"
++            frame.label = "Ensō Face Map (use Face Shade as the shade)"
              fs = tree.nodes.new("ShaderNodeEnsoFaceShadow")
              fs.parent = frame
              fs.location = (min(xs) - 500.0, min(ys) - 200.0)
 -            n = apply_to_material(mat, image, uv_name, center, fwd, up)
++            # The end of the face shade, the one thing to plug into the material. It reads the
++            # shade from the start, so the map and the drawn shapes (nose shadow, cheek
++            # triangle, highlights) are put in before it by this first bake. Without it nothing
++            # read the shade yet, and the shapes only came in with a second bake.
++            end = tree.nodes.new("NodeReroute")
++            end.label = "Face Shade"
++            end.parent = frame
++            end.location = (fs.location.x + 1000.0, fs.location.y - 815.0)
++            tree.links.new(fs.outputs["Shade"], end.inputs[0])
 +            n = apply_to_material(mat, image, uv_name, center, fwd, up,
 +                                  shapes=LAST_INFO.get("shapes"),
 +                                  vertical=LAST_INFO.get("vertical"))
          if n:
              self.report({'INFO'}, "Face map baked and added to \"%s\": plug a light's Direction into "
-                         "Ensō Face Shadow and use the Map On The Face Only result as the shade"
-@@ -507,12 +2762,192 @@ class OBJECT_OT_enso_bake_face_map(Operator):
+-                        "Ensō Face Shadow and use the Map On The Face Only result as the shade"
++                        "Ensō Face Shadow and use Face Shade (the dot at the end of the frame) as the shade"
+                         % mat.name)
+         else:
+             self.report({'INFO'}, "Face map baked: \"%s\". Give the object a material, then bake "
+@@ -507,12 +2771,192 @@ class OBJECT_OT_enso_bake_face_map(Operator):
          return {'FINISHED'}
  
  
