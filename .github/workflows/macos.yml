@@ -134,6 +134,8 @@ jobs:
       - name: Libraries are there
         working-directory: src
         run: |
+          # CMake only accepts the libraries when it finds this marker in the folder.
+          [ -e lib/macos_arm64/.git ] || mkdir lib/macos_arm64/.git
           du -sh lib/* || true
           test -d lib/macos_arm64/python
           df -h /
