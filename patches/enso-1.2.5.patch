@@ -1519,10 +1519,10 @@ index 3214343c296..677227e8efb 100644
      enso_handoff.unregister()
 diff --git a/scripts/startup/bl_operators/enso_edge_lines.py b/scripts/startup/bl_operators/enso_edge_lines.py
 new file mode 100644
-index 00000000000..ea55039b152
+index 00000000000..5c438c490ab
 --- /dev/null
 +++ b/scripts/startup/bl_operators/enso_edge_lines.py
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,505 @@
 +# SPDX-License-Identifier: GPL-2.0-or-later
 +# Ensō Edge Lines: lines and wear that sit on the real edges of the mesh, not on the screen.
 +# Copyright (C) Mix 3D Design. business@mix3ddesign.com
@@ -1535,7 +1535,10 @@ index 00000000000..ea55039b152
 +GROUP = "Ensō Edge Lines"
 +ATTR_D = "enso_edge_d"      # per corner: distance to up to four edges of its face (metres, world scale)
 +ATTR_S = "enso_edge_a"      # per corner: the angle at those edges / 180, + convex, - concave, 2 = open edge
++ATTR_M = "enso_edge_m"      # per corner, one for each of the four edges: the neighbour's UV from this face's (2 x 2)
++ATTR_T = "enso_edge_t"      # per corner, two of them: the shift that goes with it, two edges each
 +OLD_ATTRS = ("enso_edge_s",)
++MAPS_MAX_FACES = 60000
 +GROUP_VERSION = 2
 +FAR = 1.0e4
 +
@@ -1547,10 +1550,73 @@ index 00000000000..ea55039b152
 +    co = np.empty(len(me.vertices) * 3, dtype=np.float32)
 +    me.vertices.foreach_get("co", co)
 +    s = ob.matrix_world.to_3x3().to_scale()
-+    return (len(me.vertices), len(me.polygons), float(co.sum()) if co.size else 0.0, round(s.x, 5), round(s.y, 5), round(s.z, 5))
++    uv = _uv_array(me)
++    return (len(me.vertices), len(me.polygons), float(co.sum()) if co.size else 0.0, round(s.x, 5), round(s.y, 5), round(s.z, 5),
++            0.0 if uv is None else float((uv * np.array((1.0, 1.7))).sum()))
 +
 +
-+def bake_edge_data(ob):
++def _uv_array(me):
++    """The UV map a material uses when nothing else is named, per corner."""
++    if not me.uv_layers:
++        return None
++    layer = next((l for l in me.uv_layers if l.active_render), me.uv_layers.active)
++    if layer is None:
++        return None
++    uv = np.empty(len(me.loops) * 2, dtype=np.float64)
++    try:
++        layer.uv.foreach_get("vector", uv)
++    except (AttributeError, TypeError, RuntimeError):
++        layer.data.foreach_get("uv", uv)
++    return uv.reshape(-1, 2)
++
++
++def _uv_frame(co, uv, lv, loops, pa, e1, ln, uva, uvb, sign):
++    """How the UV of a face changes per metre along one of its edges and per metre away from it,
++    read from the corner of the face that lies farthest from that edge."""
++    best, bd, bx = -1, 0.0, 0.0
++    for l in loops:
++        v = co[lv[l]] - pa
++        x1 = float(v @ e1)
++        perp = v - e1 * x1
++        d = math.sqrt(float(perp @ perp))
++        if d > bd:
++            best, bd, bx = l, d, x1
++    if best < 0 or bd < 1e-9:
++        return None
++    d1 = (uvb - uva) / ln
++    d2 = (uv[best] - uva - d1 * bx) / bd * sign
++    return d1, d2
++
++
++def _neighbour_map(co, uv, lv, nxt, li, lb, loops_a, loops_b):
++    """The UV of the neighbouring face from the UV of this one, for points laid flat across their
++    shared edge: uv_b = M @ uv_a + c. The Ensō Parallax node uses it to read the neighbour's height."""
++    pa, pb = co[lv[li]], co[lv[nxt[li]]]
++    e1 = pb - pa
++    ln = math.sqrt(float(e1 @ e1))
++    if ln < 1e-9:
++        return None
++    e1 = e1 / ln
++    if lv[lb] == lv[li]:
++        ub_a, ub_b = uv[lb], uv[nxt[lb]]
++    else:
++        ub_a, ub_b = uv[nxt[lb]], uv[lb]
++    fa = _uv_frame(co, uv, lv, loops_a, pa, e1, ln, uv[li], uv[nxt[li]], 1.0)
++    fb = _uv_frame(co, uv, lv, loops_b, pa, e1, ln, ub_a, ub_b, -1.0)
++    if fa is None or fb is None:
++        return None
++    ma = np.array(((fa[0][0], fa[1][0]), (fa[0][1], fa[1][1])))
++    mb = np.array(((fb[0][0], fb[1][0]), (fb[0][1], fb[1][1])))
++    det = ma[0, 0] * ma[1, 1] - ma[0, 1] * ma[1, 0]
++    if abs(det) < 1e-12:
++        return None
++    m = mb @ np.linalg.inv(ma)
++    if not np.all(np.isfinite(m)) or abs(m[0, 0] * m[1, 1] - m[0, 1] * m[1, 0]) < 1e-8:
++        return None
++    return m, ub_a - m @ uv[li]
++
++
++def bake_edge_data(ob, maps=None):
 +    """Writes, for every corner of every face, the distance to (up to) the four sharpest edges of
 +    its face and how sharp each of them is. Inside a flat face the distance to a straight edge
 +    changes evenly, so the material can draw a band of any width along the real edges."""
@@ -1612,6 +1678,15 @@ index 00000000000..ea55039b152
 +    sval = np.zeros((nl, 4), dtype=np.float32)
 +    ls_l, lt_l = ls.tolist(), lt.tolist()
 +    absharp = np.abs(sharp)
++    # For the Edge Silhouette of Ensō Parallax: how the UV carries on into the neighbouring face.
++    if maps is None:
++        maps = uses_parallax(ob)
++    uv = _uv_array(me) if (maps and npoly <= MAPS_MAX_FACES) else None
++    mmat = np.zeros((4, nl, 4), dtype=np.float32)
++    mmat[:, :, 0] = 1.0
++    mmat[:, :, 3] = 1.0
++    moff = np.zeros((nl, 8), dtype=np.float32)
++    order_l, starts_l, cnt_l = order.tolist(), starts.tolist(), cnt.tolist()
 +    for p in range(npoly):
 +        s0, t = ls_l[p], lt_l[p]
 +        loops = range(s0, s0 + t)
@@ -1629,24 +1704,35 @@ index 00000000000..ea55039b152
 +            dd = np.linalg.norm(np.cross(pc - pa, d), axis=1) / ln
 +            dist[s0:s0 + t, j] = dd
 +            sval[s0:s0 + t, j] = sharp[ei]
++            if uv is not None and cnt_l[ei] == 2:
++                a0 = starts_l[ei]
++                lb = order_l[a0] if order_l[a0] != li else order_l[a0 + 1]
++                pb_ = int(poly_of_loop[lb])
++                found = _neighbour_map(co, uv, lv, nxt, li, lb, loops, range(ls_l[pb_], ls_l[pb_] + lt_l[pb_]))
++                if found is not None:
++                    mmat[j, s0:s0 + t] = found[0].ravel()
++                    moff[s0:s0 + t, 2 * j:2 * j + 2] = found[1]
 +    for name in OLD_ATTRS:
 +        if me.attributes.get(name) is not None:
 +            me.attributes.remove(me.attributes[name])
 +    keep = me.color_attributes.active_color_name if me.color_attributes.active_color else None
 +    keep_r = me.color_attributes.render_color_index
-+    for name, arr in ((ATTR_D, dist), (ATTR_S, sval)):
++    layers = [(ATTR_D, dist), (ATTR_S, sval)]
++    if maps:
++        layers += [(ATTR_M + str(k), mmat[k]) for k in range(4)] + [(ATTR_T + "0", moff[:, :4]), (ATTR_T + "1", moff[:, 4:])]
++    for name, arr in layers:
 +        at = me.attributes.get(name)
 +        if at is not None and (at.data_type != 'FLOAT_COLOR' or at.domain != 'CORNER'):
 +            me.attributes.remove(at)
 +            at = None
 +        if at is None:
 +            at = me.attributes.new(name, 'FLOAT_COLOR', 'CORNER')
-+        at.data.foreach_set("color", arr.ravel())
++        at.data.foreach_set("color", np.ascontiguousarray(arr, dtype=np.float32).ravel())
 +    # Do not let the edge data become the mesh's vertex colours.
 +    if keep:
 +        me.color_attributes.active_color_name = keep
-+    elif me.color_attributes.active_color and me.color_attributes.active_color.name in (ATTR_D, ATTR_S):
-+        others = [c for c in me.color_attributes if c.name not in (ATTR_D, ATTR_S)]
++    elif me.color_attributes.active_color and me.color_attributes.active_color.name.startswith("enso_edge_"):
++        others = [c for c in me.color_attributes if not c.name.startswith("enso_edge_")]
 +        if others:
 +            me.color_attributes.active_color = others[0]
 +    if keep_r >= 0:
@@ -1769,6 +1855,29 @@ index 00000000000..ea55039b152
 +    return False
 +
 +
++def uses_parallax(ob):
++    """Whether a material of the object cuts its outline with Ensō Parallax (Edge Silhouette)."""
++    if ob is None or ob.type != 'MESH':
++        return False
++    for slot in ob.material_slots:
++        m = slot.material
++        if m is not None and m.use_nodes and m.node_tree is not None and _tree_parallax(m.node_tree, set()):
++            return True
++    return False
++
++
++def _tree_parallax(tree, seen):
++    if tree.name in seen:
++        return False
++    seen.add(tree.name)
++    for n in tree.nodes:
++        if n.bl_idname == "ShaderNodeEnsoParallax" and getattr(n, "silhouette", False):
++            return True
++        if n.type == 'GROUP' and n.node_tree is not None and _tree_parallax(n.node_tree, seen):
++            return True
++    return False
++
++
 +def _tree_uses(tree, seen):
 +    if tree.name in seen:
 +        return False
@@ -1776,6 +1885,8 @@ index 00000000000..ea55039b152
 +    for n in tree.nodes:
 +        if n.bl_idname == "ShaderNodeEnsoEdgeLines":
 +            return True
++        if n.bl_idname == "ShaderNodeEnsoParallax" and getattr(n, "silhouette", False):
++            return True     # its Edge Silhouette reads the same edge data
 +        if n.type == 'GROUP' and n.node_tree is not None:
 +            if n.node_tree.name.startswith(GROUP) or _tree_uses(n.node_tree, seen):
 +                return True
@@ -1810,7 +1921,8 @@ index 00000000000..ea55039b152
 +        if ob is None or ob.type != 'MESH' or ob.mode == 'EDIT' or not uses_group(ob):
 +            continue
 +        try:
-+            if _signs.get(ob.name) != _signature(ob) or ob.data.attributes.get(ATTR_S) is None:
++            if (_signs.get(ob.name) != _signature(ob) or ob.data.attributes.get(ATTR_S) is None or
++                    (ob.data.attributes.get(ATTR_M + "0") is None and uses_parallax(ob))):
 +                bake_edge_data(ob)
 +        except (RuntimeError, ReferenceError, ValueError):
 +            pass
@@ -5355,7 +5467,7 @@ index ae1713be06c..e303db367cb 100644
          layout.separator()
          self.draw_menu(layout, "Group")
 diff --git a/scripts/startup/bl_ui/node_add_menu_shader.py b/scripts/startup/bl_ui/node_add_menu_shader.py
-index a2c501f9968..fb6bef3d4a0 100644
+index a2c501f9968..bfe941797d4 100644
 --- a/scripts/startup/bl_ui/node_add_menu_shader.py
 +++ b/scripts/startup/bl_ui/node_add_menu_shader.py
 @@ -543,11 +543,17 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
@@ -5441,7 +5553,7 @@ index a2c501f9968..fb6bef3d4a0 100644
          self.node_operator(layout, "ShaderNodeEnsoCelBands", poll=eevee, icon_value=ic("cel"))
          self.node_operator(layout, "ShaderNodeEnsoSmoothNormals", poll=eevee, icon_value=ic("normals"))
          self.node_operator(layout, "ShaderNodeEnsoFaceShadow", poll=eevee, icon_value=ic("face"))
-@@ -591,28 +610,78 @@ class NODE_MT_shader_node_npr_base(node_add_menu.NodeMenu):
+@@ -591,28 +610,80 @@ class NODE_MT_shader_node_npr_base(node_add_menu.NodeMenu):
          self.node_operator(layout, "ShaderNodeEnsoHairRing", poll=eevee, icon_value=ic("hair"))
          self.node_operator(layout, "ShaderNodeEnsoHairShadow", poll=eevee, icon_value=ic("hair"))
          self.node_operator(layout, "ShaderNodeEnsoHairHighlight", poll=eevee, icon_value=ic("hairhi"))
@@ -5465,6 +5577,7 @@ index a2c501f9968..fb6bef3d4a0 100644
 +        eevee = object_eevee_shader_nodes_poll(context)
 +        _enso_eevee_only(layout, eevee)
          self.node_operator(layout, "ShaderNodeEnsoLightSelect", poll=eevee, icon_value=ic("lightselect"))
++        self.node_operator(layout, "ShaderNodeEnsoLightController", poll=eevee, icon_value=ic("lightselect"))
          self.node_operator(layout, "ShaderNodeEnsoShadeInfo", poll=eevee, icon_value=ic("shadeinfo"))
          self.node_operator(layout, "ShaderNodeEnsoHighlight", poll=eevee, icon_value=ic("highlight"))
          self.node_operator(layout, "ShaderNodeEnsoLightRim", poll=eevee, icon_value=ic("rim"))
@@ -5508,6 +5621,7 @@ index a2c501f9968..fb6bef3d4a0 100644
 -        self.node_operator(layout, "ShaderNodeEnsoScreenRim", poll=eevee, icon_value=ic("light"))
 -        self.node_operator(layout, "ShaderNodeEnsoHatching", poll=eevee, icon_value=ic("shadow"))
 +        self.node_operator(layout, "ShaderNodeEnsoBrushNormals", poll=eevee, icon_value=ic("brush"))
++        self.node_operator(layout, "ShaderNodeEnsoParallax", poll=eevee, icon_value=ic("brush"))
 +        layout.operator("node.enso_painted_strokes", text="Ensō Painted Strokes", icon_value=ic("brush"))
 +
 +
@@ -5529,7 +5643,7 @@ index a2c501f9968..fb6bef3d4a0 100644
          layout.separator()
          self.draw_assets_for_catalog(layout, self.bl_label)
  
-@@ -639,7 +708,8 @@ class NODE_MT_shader_node_all_base(node_add_menu.NodeMenu):
+@@ -639,7 +710,8 @@ class NODE_MT_shader_node_all_base(node_add_menu.NodeMenu):
          self.draw_menu(layout, "Texture")
          self.draw_menu(layout, "Utilities")
          layout.separator()
@@ -5539,7 +5653,7 @@ index a2c501f9968..fb6bef3d4a0 100644
          self.draw_root_assets(layout)
          layout.separator()
          self.draw_menu(layout, "Group")
-@@ -660,6 +730,10 @@ add_menus = {
+@@ -660,6 +732,10 @@ add_menus = {
      "NODE_MT_category_shader_text": NODE_MT_shader_node_text_base,
      "NODE_MT_category_shader_utilities": NODE_MT_shader_node_utilities_base,
      "NODE_MT_category_shader_npr": NODE_MT_shader_node_npr_base,
@@ -5550,7 +5664,7 @@ index a2c501f9968..fb6bef3d4a0 100644
      "NODE_MT_shader_node_add_all": NODE_MT_shader_node_all_base,
  }
  add_menus = node_add_menu.generate_menus(
-@@ -683,6 +757,10 @@ swap_menus = {
+@@ -683,6 +759,10 @@ swap_menus = {
      "NODE_MT_shader_node_text_swap": NODE_MT_shader_node_text_base,
      "NODE_MT_shader_node_utilities_swap": NODE_MT_shader_node_utilities_base,
      "NODE_MT_shader_node_npr_swap": NODE_MT_shader_node_npr_base,
@@ -5590,7 +5704,7 @@ index 493662171c6..378c7a31eaa 100644
  /** e.g. "Ensō Engine 1.1 (5.3.0)". */
  const char *BKE_enso_version_string();
 diff --git a/source/blender/blenkernel/intern/blender.cc b/source/blender/blenkernel/intern/blender.cc
-index 6e1370d809e..6fb126624f8 100644
+index 6e1370d809e..b8d26a270ed 100644
 --- a/source/blender/blenkernel/intern/blender.cc
 +++ b/source/blender/blenkernel/intern/blender.cc
 @@ -150,7 +150,7 @@ const char *BKE_blender_version_string()
@@ -5598,7 +5712,7 @@ index 6e1370d809e..6fb126624f8 100644
  
  /* Release stage shown after the Ensō version ("" for a final release). */
 -#define ENSO_ENGINE_VERSION_STAGE " Beta"
-+#define ENSO_ENGINE_VERSION_STAGE ".4"
++#define ENSO_ENGINE_VERSION_STAGE ".5"
  
  const char *BKE_enso_version_string()
  {
@@ -6607,7 +6721,7 @@ index 44b5e8e4447..230bf72ece0 100644
 +#  define enso_blur_branch(fn, result) result = fn(kg, sd);
  #endif
 diff --git a/source/blender/gpu/shaders/material/gpu_shader_material_enso_brush_normals.bsl.hh b/source/blender/gpu/shaders/material/gpu_shader_material_enso_brush_normals.bsl.hh
-index 2d0fe64e110..cb6370ea2dc 100644
+index 2d0fe64e110..3e6c3327816 100644
 --- a/source/blender/gpu/shaders/material/gpu_shader_material_enso_brush_normals.bsl.hh
 +++ b/source/blender/gpu/shaders/material/gpu_shader_material_enso_brush_normals.bsl.hh
 @@ -313,7 +313,7 @@ void node_enso_brush_normals_image(float scale,
@@ -6647,8 +6761,506 @@ index 2d0fe64e110..cb6370ea2dc 100644
    enso_painterly_cells((co + warp) * s, sharp, randomness, seed, center, random_vector);
    position = center / s;
    dab = random_vector.x;
+@@ -409,3 +423,497 @@ void node_enso_painterly_normals(float3 co,
+   float3 mixed = mix(N, Nw, saturate(strength));
+   normal = (dot(mixed, mixed) > 1e-8f) ? normalize(mixed) : N;
+ }
++
++/* -------------------------------------------------------------------- Ensō Parallax */
++/* A height image made to look displaced without moving any geometry. The view ray is followed
++ * down into the height field (a few jittered steps, more at flat angles, then a bisection), and
++ * the node hands back the texture coordinate where the ray lands. The frame comes from screen
++ * derivatives, so any coordinate works and no tangents are needed, and Depth is in real units.
++ *
++ * Corners. Every face of the mesh is pushed in by its own height, and what is left of the
++ * object is what all of them leave: a stone only stands at a corner if both faces have stone
++ * there. The mesh's edge data gives, for the outward edges of the face, the distance to the
++ * edge, the angle of the fold, and how the coordinate of the neighbouring face follows from
++ * this one's across the edge. So the neighbour's height can be read from here: the ray can
++ * land on the neighbour's stones and is then given the neighbour's coordinate and normal. Both
++ * faces then draw one and the same shape, whatever the UV layout. (With a coordinate of your
++ * own connected, the image is taken to run on around the edge unchanged.) */
++float enso_parallax_height(sampler2D ima, float2 uv, float lod, float lo, float inv_range)
++{
++  float4 s = textureLod(ima, uv, lod);
++  return saturate((dot(s.rgb, float3(1.0f / 3.0f)) - lo) * inv_range);
++}
++
++/* True when a point `slide` away on the face lies beyond one of its outward edges. */
++bool enso_parallax_past_edge(float dist, float angle, float3 grad, float3 slide)
++{
++  /* Outward corners sharper than about 15 degrees, and open borders (2). */
++  if (angle < 0.08f) {
++    return false;
++  }
++  return dist + dot(grad, slide) < 0.0f;
++}
++
++/* The neighbouring face across one outward edge. For the point reached at `t` along the ray:
++ * how far it is inside what that face leaves standing, in metres (negative: carved away).
++ * `uv_b` is the coordinate on the neighbour and `h_b` its height there. */
++float enso_parallax_side(sampler2D ima,
++                         float2 uv,
++                         float2 out_uv,
++                         float dist,
++                         float rate,
++                         float sn,
++                         float cs,
++                         float on,
++                         float t,
++                         float depth,
++                         float tiling,
++                         float joint,
++                         float lod,
++                         float lod_wide,
++                         float lo,
++                         float inv_range,
++                         float4 map,
++                         float2 map_add,
++                         float round_r,
++                         float2 &uv_b,
++                         float &h_b,
++                         float4 &arc)
++{
++  uv_b = uv;
++  h_b = 1.0f;
++  arc = float4(1.0f, 0.0f, 0.0f, 0.0f);
++  if (on < 0.5f) {
++    return 1e9f;
++  }
++  float r = dist + rate * t;
++  float a = t * depth;
++  /* Depth below the neighbour's plane, and the way along it from the edge. */
++  float db = r * sn + a * cs;
++  if (round_r > 0.0f && sn > 0.05f) {
++    /* The rounded corner: a quarter pipe lying along the edge, touching both faces. Seen from
++     * its centre line, the point is `al` toward this face and `be` toward the neighbour. Between
++     * the two it belongs to the round, where the two faces melt into one surface: one height,
++     * read where the round is unrolled flat, and measured in from the round. */
++    float x = round_r - a;
++    float y = round_r - db;
++    float inv = 1.0f / (sn * sn);
++    float al = (x - y * cs) * inv;
++    float be = (y - x * cs) * inv;
++    if (al > 0.0f && be > 0.0f) {
++      float from_centre = sqrt(max(al * al + be * be + 2.0f * al * be * cs, 0.0f));
++      float turn = be / (al + be);
++      float half_way = round_r * sn / (1.0f + cs);
++      float s = half_way * (2.0f * turn - 1.0f);
++      float2 w = uv + out_uv * (r + s);
++      uv_b = (s > 0.0f) ? float2(dot(map.xy, w), dot(map.zw, w)) + map_add : w;
++      h_b = enso_parallax_height(ima, uv_b * tiling, lod, lo, inv_range);
++      if (joint > 0.0f) {
++        h_b *= smoothstep(0.0f, joint, abs(s));
++      }
++      arc = float4(al, be, 1.0f, s);
++      return (round_r - from_centre) - (1.0f - h_b) * depth;
++    }
++  }
++  if (db >= depth) {
++    return 1e9f;
++  }
++  float sb = a * sn - r * cs;
++  /* The place on the neighbour, as this face's coordinate carried on around the edge, then
++   * turned into the neighbour's own coordinate when the mesh has that written down. */
++  float2 w = uv + out_uv * (r + sb);
++  uv_b = float2(dot(map.xy, w), dot(map.zw, w)) + map_add;
++  if (db < 0.0f) {
++    h_b = 0.0f;
++    return db;
++  }
++  /* Seen from the side, a thin joint of the neighbour would be a slit as deep as the whole
++   * Depth, torn into the stones of this face. The neighbour's height is therefore also read
++   * blurred over about one Depth: thin joints close up to a shallow notch, wide gaps stay. */
++  h_b = max(enso_parallax_height(ima, uv_b * tiling, lod, lo, inv_range),
++            enso_parallax_height(ima, uv_b * tiling, lod_wide, lo, inv_range));
++  if (joint > 0.0f) {
++    h_b *= smoothstep(0.0f, joint, max(sb, 0.0f));
++  }
++  return db - (1.0f - h_b) * depth;
++}
++
++[[node]]
++void node_enso_parallax_off(float3 uvw,
++                            float depth,
++                            float tiling,
++                            float steps,
++                            float3 light_dir,
++                            float3 N,
++                            float black_level,
++                            float white_level,
++                            float corner_joint,
++                            float corner_round,
++                            float3 &out_uv,
++                            float &height,
++                            float &alpha,
++                            float &shadow,
++                            float3 &normal)
++{
++  out_uv = float3(uvw.xy * tiling, 0.0f);
++  height = 1.0f;
++  alpha = 1.0f;
++  shadow = 1.0f;
++  normal = normalize(N);
++}
++
++[[node]]
++void node_enso_parallax(float3 uvw,
++                        float depth,
++                        float tiling,
++                        float steps,
++                        float3 light_dir,
++                        float3 N,
++                        float black_level,
++                        float white_level,
++                        float corner_joint,
++                        float corner_round,
++                        float silhouette,
++                        float use_light,
++                        float4 edge_d,
++                        float4 edge_a,
++                        float use_maps,
++                        float4 edge_m0,
++                        float4 edge_m1,
++                        float4 edge_m2,
++                        float4 edge_m3,
++                        float4 edge_t0,
++                        float4 edge_t1,
++                        [[resource_table]] KernelGlobals &kg,
++                        const ShadingData &sd,
++                        sampler2D ima,
++                        float3 &out_uv,
++                        float &height,
++                        float &alpha,
++                        float &shadow,
++                        float3 &normal)
++{
++  N = normalize(N);
++  /* Displacement maps rarely use the whole range from black to white. */
++  float lo = black_level;
++  float inv_range = 1.0f / max(white_level - black_level, 1e-4f);
++  float2 uv0 = uvw.xy;
++  out_uv = float3(uv0 * tiling, 0.0f);
++  height = 1.0f;
++  alpha = 1.0f;
++  shadow = 1.0f;
++  normal = N;
++#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
++  float3 P = sd.P;
++  float3 dp1 = float3(gpu_dfdx(P.x), gpu_dfdx(P.y), gpu_dfdx(P.z));
++  float3 dp2 = float3(gpu_dfdy(P.x), gpu_dfdy(P.y), gpu_dfdy(P.z));
++  float2 du1 = float2(gpu_dfdx(uv0.x), gpu_dfdx(uv0.y));
++  float2 du2 = float2(gpu_dfdy(uv0.x), gpu_dfdy(uv0.y));
++  /* How the distance to each edge changes over the screen. Taken here, before any branch. */
++  float4 ed_dx = float4(gpu_dfdx(edge_d.x), gpu_dfdx(edge_d.y), gpu_dfdx(edge_d.z), gpu_dfdx(edge_d.w));
++  float4 ed_dy = float4(gpu_dfdy(edge_d.x), gpu_dfdy(edge_d.y), gpu_dfdy(edge_d.z), gpu_dfdy(edge_d.w));
++  float3 Ng = normalize(sd.Ng);
++  float3 dp2perp = cross(dp2, Ng);
++  float3 dp1perp = cross(Ng, dp1);
++  float det = dot(dp1, dp2perp);
++  if (abs(det) < 1e-24f) {
++    return;
++  }
++  /* How fast u and v change per metre moved in the world. */
++  float3 gu = (dp2perp * du1.x + dp1perp * du2.x) / det;
++  float3 gv = (dp2perp * du1.y + dp1perp * du2.y) / det;
++
++  float3 V = coordinate_impl(kg, sd, sd.P, sd.N).incoming;
++  float ndv = max(dot(Ng, V), 0.07f);
++  /* Coordinate shift when the ray has reached the full depth. */
++  float2 shift = -float2(dot(gu, V), dot(gv, V)) / ndv * depth;
++
++  float2 size = float2(textureSize(ima, 0));
++  float rho = max(length(du1), length(du2)) * abs(tiling) * max(size.x, size.y);
++  float lod = max(log2(max(rho, 1e-8f)), 0.0f);
++  float lod_wide = max(lod, log2(max(depth * max(length(gu), length(gv)) * abs(tiling) * max(size.x, size.y), 1.0f)));
++
++  int count = int(ceil(clamp(steps, 2.0f, 64.0f) * mix(1.0f, 0.4f, saturate(dot(Ng, V)))));
++  float jit;
++  enso_pixel_jitter(kg, sd.frag_co.xy, jit);
++  float dt = 1.0f / float(count);
++  float t_prev = 0.0f;
++  float t = dt * jit;
++  bool hit = false;
++
++  /* The outward edges of this face: which way the distance to each grows (in the world), how
++   * fast the ray moves away from it, and the fold. */
++  float3 slide_full = (Ng * dot(Ng, V) - V) * (depth / ndv);
++  float3 kx = dp2perp / det;
++  float3 ky = dp1perp / det;
++  float3 g0 = kx * ed_dx.x + ky * ed_dy.x;
++  float3 g1 = kx * ed_dx.y + ky * ed_dy.y;
++  float3 g2 = kx * ed_dx.z + ky * ed_dy.z;
++  float3 g3 = kx * ed_dx.w + ky * ed_dy.w;
++  float joint = (silhouette > 0.5f) ? max(corner_joint, 0.0f) : 0.0f;
++  /* Corner Round is a part of Depth. */
++  float round_r = (silhouette > 0.5f) ? clamp(corner_round, 0.0f, 3.0f) * depth : 0.0f;
++  float4 e_on = float4(0.0f);
++  float4 e_rate = float4(0.0f);
++  float4 e_sn = float4(1.0f);
++  float4 e_cs = float4(0.0f);
++  float2 o0 = float2(0.0f);
++  float2 o1 = float2(0.0f);
++  float2 o2 = float2(0.0f);
++  float2 o3 = float2(0.0f);
++  /* Coordinate of each neighbour from this face's: a 2 by 2 matrix and a shift. Without the
++   * data (or with a coordinate of your own) the image just runs on around the edge. */
++  float4 ident = float4(1.0f, 0.0f, 0.0f, 1.0f);
++  bool mapped = use_maps > 0.5f;
++  bool ok0 = mapped && abs(edge_m0.x * edge_m0.w - edge_m0.y * edge_m0.z) > 1e-8f;
++  bool ok1 = mapped && abs(edge_m1.x * edge_m1.w - edge_m1.y * edge_m1.z) > 1e-8f;
++  bool ok2 = mapped && abs(edge_m2.x * edge_m2.w - edge_m2.y * edge_m2.z) > 1e-8f;
++  bool ok3 = mapped && abs(edge_m3.x * edge_m3.w - edge_m3.y * edge_m3.z) > 1e-8f;
++  float4 mp0 = ok0 ? edge_m0 : ident;
++  float4 mp1 = ok1 ? edge_m1 : ident;
++  float4 mp2 = ok2 ? edge_m2 : ident;
++  float4 mp3 = ok3 ? edge_m3 : ident;
++  float2 ma0 = ok0 ? edge_t0.xy : float2(0.0f);
++  float2 ma1 = ok1 ? edge_t0.zw : float2(0.0f);
++  float2 ma2 = ok2 ? edge_t1.xy : float2(0.0f);
++  float2 ma3 = ok3 ? edge_t1.zw : float2(0.0f);
++  /* Corner Joint counts every outward edge of the face. */
++  float4 all_d = float4(1e9f);
++  float4 all_r = float4(0.0f);
++  float t_max = 1.0f;
++  if (silhouette > 0.5f) {
++    /* Folds from about 15 to 135 degrees take part; open borders (2) only cut. */
++    e_on = mix(float4(0.0f), float4(1.0f), greaterThan(edge_a, float4(0.08f))) *
++           mix(float4(0.0f), float4(1.0f), lessThan(edge_a, float4(0.76f)));
++    e_rate = float4(dot(g0, slide_full), dot(g1, slide_full), dot(g2, slide_full), dot(g3, slide_full));
++    float4 phi = edge_a * 3.14159265f;
++    e_sn = sin(phi);
++    e_cs = cos(phi);
++    /* Coordinate change per metre moved across the edge, outward. */
++    o0 = -float2(dot(gu, g0), dot(gv, g0));
++    o1 = -float2(dot(gu, g1), dot(gv, g1));
++    o2 = -float2(dot(gu, g2), dot(gv, g2));
++    o3 = -float2(dot(gu, g3), dot(gv, g3));
++    float4 corner = mix(float4(0.0f), float4(1.0f), greaterThan(edge_a, float4(0.08f))) *
++                    mix(float4(0.0f), float4(1.0f), lessThan(edge_a, float4(1.5f)));
++    all_d = mix(float4(1e9f), edge_d, greaterThan(corner, float4(0.5f)));
++    all_r = e_rate * corner;
++    /* Inside the band along a fold the ray may have to go on below the full depth before it
++     * meets stone. Only these pixels pay for the longer walk. */
++    float4 close = min(edge_d, edge_d + e_rate) * e_sn;
++    close = mix(float4(1e9f), close, greaterThan(e_on, float4(0.5f)));
++    if (min(min(close.x, close.y), min(close.z, close.w)) < max(depth, round_r)) {
++      t_max = 2.0f;
++    }
++  }
++  int total = int(ceil(float(count) * t_max));
++  float2 ub;
++  float hb;
++  float4 ar;
++  for (int i = 0; i < 128; i++) {
++    if (i >= total) {
++      break;
++    }
++    float2 uv_t = uv0 + shift * t;
++    float4 ad = all_d + all_r * t;
++    float fade = (joint > 0.0f) ? smoothstep(0.0f, joint, min(min(ad.x, ad.y), min(ad.z, ad.w))) : 1.0f;
++    float d = 1.0f - fade * enso_parallax_height(ima, uv_t * tiling, lod, lo, inv_range);
++    {
++      float in_round = 0.0f;
++      float m = enso_parallax_side(ima, uv_t, o0, edge_d.x, e_rate.x, e_sn.x, e_cs.x, e_on.x, t, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp0, ma0, round_r, ub, hb, ar);
++      in_round = max(in_round, ar.z);
++      m = min(m, enso_parallax_side(ima, uv_t, o1, edge_d.y, e_rate.y, e_sn.y, e_cs.y, e_on.y, t, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp1, ma1, round_r, ub, hb, ar));
++      in_round = max(in_round, ar.z);
++      m = min(m, enso_parallax_side(ima, uv_t, o2, edge_d.z, e_rate.z, e_sn.z, e_cs.z, e_on.z, t, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp2, ma2, round_r, ub, hb, ar));
++      in_round = max(in_round, ar.z);
++      m = min(m, enso_parallax_side(ima, uv_t, o3, edge_d.w, e_rate.w, e_sn.w, e_cs.w, e_on.w, t, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp3, ma3, round_r, ub, hb, ar));
++      in_round = max(in_round, ar.z);
++      if (m >= 0.0f && (d <= t || in_round > 0.5f)) {
++        hit = true;
++        break;
++      }
++    }
++    t_prev = t;
++    t += dt;
++  }
++  if (!hit) {
++    t = t_max;
++  }
++  else {
++    for (int i = 0; i < 5; i++) {
++      float mid = 0.5f * (t_prev + t);
++      float2 uv_t = uv0 + shift * mid;
++      float4 ad = all_d + all_r * mid;
++      float fade = (joint > 0.0f) ? smoothstep(0.0f, joint, min(min(ad.x, ad.y), min(ad.z, ad.w))) : 1.0f;
++      float d = 1.0f - fade * enso_parallax_height(ima, uv_t * tiling, lod, lo, inv_range);
++      float in_round = 0.0f;
++      float m = 1e9f;
++      {
++        m = enso_parallax_side(ima, uv_t, o0, edge_d.x, e_rate.x, e_sn.x, e_cs.x, e_on.x, mid, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp0, ma0, round_r, ub, hb, ar);
++        in_round = max(in_round, ar.z);
++        m = min(m, enso_parallax_side(ima, uv_t, o1, edge_d.y, e_rate.y, e_sn.y, e_cs.y, e_on.y, mid, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp1, ma1, round_r, ub, hb, ar));
++        in_round = max(in_round, ar.z);
++        m = min(m, enso_parallax_side(ima, uv_t, o2, edge_d.z, e_rate.z, e_sn.z, e_cs.z, e_on.z, mid, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp2, ma2, round_r, ub, hb, ar));
++        in_round = max(in_round, ar.z);
++        m = min(m, enso_parallax_side(ima, uv_t, o3, edge_d.w, e_rate.w, e_sn.w, e_cs.w, e_on.w, mid, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp3, ma3, round_r, ub, hb, ar));
++        in_round = max(in_round, ar.z);
++      }
++      if (m >= 0.0f && (d <= mid || in_round > 0.5f)) {
++        t = mid;
++      }
++      else {
++        t_prev = mid;
++      }
++    }
++  }
++  /* Where the ray is now: on this face's own stone, or on the stone of a neighbouring face. */
++  float2 uv_hit = uv0 + shift * t;
++  float4 hd = all_d + all_r * t;
++  float joint_fade = (joint > 0.0f) ? smoothstep(0.0f, joint, min(min(hd.x, hd.y), min(hd.z, hd.w))) : 1.0f;
++  height = joint_fade * enso_parallax_height(ima, uv_hit * tiling, lod, lo, inv_range);
++  float own = (t - (1.0f - height)) * depth;
++  float2 u0;
++  float2 u1;
++  float2 u2;
++  float2 u3;
++  float h0;
++  float h1;
++  float h2;
++  float h3;
++  float4 a0;
++  float4 a1;
++  float4 a2;
++  float4 a3;
++  float m0 = enso_parallax_side(ima, uv_hit, o0, edge_d.x, e_rate.x, e_sn.x, e_cs.x, e_on.x, t, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp0, ma0, round_r, u0, h0, a0);
++  float m1 = enso_parallax_side(ima, uv_hit, o1, edge_d.y, e_rate.y, e_sn.y, e_cs.y, e_on.y, t, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp1, ma1, round_r, u1, h1, a1);
++  float m2 = enso_parallax_side(ima, uv_hit, o2, edge_d.z, e_rate.z, e_sn.z, e_cs.z, e_on.z, t, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp2, ma2, round_r, u2, h2, a2);
++  float m3 = enso_parallax_side(ima, uv_hit, o3, edge_d.w, e_rate.w, e_sn.w, e_cs.w, e_on.w, t, depth, tiling, joint, lod, lod_wide, lo, inv_range, mp3, ma3, round_r, u3, h3, a3);
++  /* The side the ray reached last is the one it stands on. */
++  float m_side = m0;
++  float2 uv_side = u0;
++  float h_side = h0;
++  float3 g_side = g0;
++  float sn_side = e_sn.x;
++  float cs_side = e_cs.x;
++  float rate_side = e_rate.x;
++  float4 mp_side = mp0;
++  float4 arc_side = a0;
++  if ((m1 < m_side && arc_side.z < 0.5f) || (a1.z > 0.5f && arc_side.z < 0.5f)) {
++    m_side = m1;
++    uv_side = u1;
++    h_side = h1;
++    g_side = g1;
++    sn_side = e_sn.y;
++    cs_side = e_cs.y;
++    rate_side = e_rate.y;
++    mp_side = mp1;
++    arc_side = a1;
++  }
++  if ((m2 < m_side && arc_side.z < 0.5f) || (a2.z > 0.5f && arc_side.z < 0.5f)) {
++    m_side = m2;
++    uv_side = u2;
++    h_side = h2;
++    g_side = g2;
++    sn_side = e_sn.z;
++    cs_side = e_cs.z;
++    rate_side = e_rate.z;
++    mp_side = mp2;
++    arc_side = a2;
++  }
++  if ((m3 < m_side && arc_side.z < 0.5f) || (a3.z > 0.5f && arc_side.z < 0.5f)) {
++    m_side = m3;
++    uv_side = u3;
++    h_side = h3;
++    g_side = g3;
++    sn_side = e_sn.w;
++    cs_side = e_cs.w;
++    rate_side = e_rate.w;
++    mp_side = mp3;
++    arc_side = a3;
++  }
++  bool in_round = arc_side.z > 0.5f;
++  bool on_side = in_round || ((m_side < own) && (m_side < 1e8f));
++  if (in_round) {
++    /* On the round the normal turns evenly from this face to the neighbour. */
++    float nx = arc_side.x + arc_side.y * cs_side;
++    float ny = arc_side.y * sn_side;
++    float nl = max(sqrt(nx * nx + ny * ny), 1e-6f);
++    cs_side = nx / nl;
++    sn_side = ny / nl;
++  }
++  bool side_coord = !in_round || arc_side.w > 0.0f;
++  float3 n_out = -g_side;
++  float g_len = length(n_out);
++  n_out = (g_len > 1e-6f) ? n_out / g_len : float3(0.0f);
++  float3 n_base = N;
++  if (on_side) {
++    uv_hit = uv_side;
++    height = h_side;
++    /* The neighbour's normal: this face's, turned around the edge by the fold. */
++    n_base = normalize(N * cs_side + n_out * sn_side);
++  }
++  float2 uv_tex = uv_hit * tiling;
++  out_uv = float3(uv_tex, 0.0f);
++  float d_hit = 1.0f - height;
++
++  if (silhouette > 0.5f) {
++    /* Past a corner or an open border there is no wall left: the pixel is cut, and the outline
++     * of the object takes the shape of the height. The same when the ray found no stone
++     * because a neighbour it is heading for has carved it away: it leaves through that side. */
++    float3 slide = slide_full * t;
++    if (!on_side || !hit) {
++      if (enso_parallax_past_edge(edge_d.x, edge_a.x, g0, slide) ||
++          enso_parallax_past_edge(edge_d.y, edge_a.y, g1, slide) ||
++          enso_parallax_past_edge(edge_d.z, edge_a.z, g2, slide) ||
++          enso_parallax_past_edge(edge_d.w, edge_a.w, g3, slide))
++      {
++        alpha = 0.0f;
++      }
++    }
++    if (!hit && on_side && rate_side < 0.0f) {
++      alpha = 0.0f;
++    }
++  }
++
++  /* Normal of the height field, in the world. */
++  float2 texel = exp2(lod) / size;
++  float hx = enso_parallax_height(ima, uv_tex + float2(texel.x, 0.0f), lod, lo, inv_range) -
++             enso_parallax_height(ima, uv_tex - float2(texel.x, 0.0f), lod, lo, inv_range);
++  float hy = enso_parallax_height(ima, uv_tex + float2(0.0f, texel.y), lod, lo, inv_range) -
++             enso_parallax_height(ima, uv_tex - float2(0.0f, texel.y), lod, lo, inv_range);
++  float2 slope = float2(hx / (2.0f * texel.x), hy / (2.0f * texel.y));
++  if (on_side && side_coord) {
++    /* From the neighbour's coordinate back to this face's. */
++    slope = float2(mp_side.x * slope.x + mp_side.z * slope.y, mp_side.y * slope.x + mp_side.w * slope.y);
++  }
++  float3 grad = depth * tiling * (gu * slope.x + gv * slope.y);
++  if (on_side) {
++    /* The slope lies in the neighbour's plane: turn the part that runs across the edge. */
++    float across = dot(grad, n_out);
++    grad += (n_out * cs_side - Ng * sn_side - n_out) * across;
++  }
++  float3 bumped = n_base - grad;
++  if (dot(bumped, bumped) > 1e-12f) {
++    normal = normalize(bumped);
++  }
++
++  if (use_light > 0.5f && dot(light_dir, light_dir) > 1e-12f) {
++    /* Walk from the landing point up toward the light: anything higher than the ray shades it. */
++    float3 L = normalize(light_dir);
++    float ndl = dot(Ng, L);
++    if (ndl > 0.0f && !on_side) {
++      float2 lshift = float2(dot(gu, L), dot(gv, L)) / max(ndl, 0.12f) * depth;
++      float occ = 0.0f;
++      const int taps = 8;
++      for (int i = 0; i < taps; i++) {
++        float f = (float(i) + 0.3f + 0.7f * jit) / float(taps);
++        float ray_d = d_hit * (1.0f - f);
++        float2 uv_s = (uv_hit + lshift * (d_hit - ray_d)) * tiling;
++        float surf_d = 1.0f - enso_parallax_height(ima, uv_s, lod, lo, inv_range);
++        occ = max(occ, (ray_d - surf_d) / max(f, 0.15f));
++      }
++      shadow = 1.0f - saturate(occ * 6.0f);
++    }
++  }
++#endif
++}
 diff --git a/source/blender/gpu/shaders/material/gpu_shader_material_enso_cel.bsl.hh b/source/blender/gpu/shaders/material/gpu_shader_material_enso_cel.bsl.hh
-index c4407a46988..b60c019f24c 100644
+index c4407a46988..62e91385266 100644
 --- a/source/blender/gpu/shaders/material/gpu_shader_material_enso_cel.bsl.hh
 +++ b/source/blender/gpu/shaders/material/gpu_shader_material_enso_cel.bsl.hh
 @@ -134,9 +134,19 @@ void node_enso_face_shadow(float3 light_dir,
@@ -6834,7 +7446,7 @@ index c4407a46988..b60c019f24c 100644
    if (dot(light_dir, light_dir) < 1e-12f) {
      /* No direction: the light is off (Ensō Light Select with a hidden light). */
      shade = 0.0f;
-@@ -317,7 +432,37 @@ void node_enso_shade_info(float3 light_dir,
+@@ -317,7 +432,58 @@ void node_enso_shade_info(float3 light_dir,
     * it is either the object itself or another one. */
    float by_other = 0.0f;
    float by_self = 0.0f;
@@ -6844,7 +7456,10 @@ index c4407a46988..b60c019f24c 100644
 +   * light but the shading normal (smoothed, rounded) still says lit, the maps report a shadow
 +   * along every fold and edge: streaks that are not cast by anything. Only trust the maps where
 +   * the real surface faces the light. */
-+  float real_facing = smoothstep(0.0f, 0.08f, dot(sd.N, L));
++  /* sd.N is the interpolated normal: on a smooth shaded mesh with few faces it still says "lit"
++   * on a face that really looks away from the light, and the maps then paint that whole face as
++   * a grey, noisy shadow. The face normal decides. */
++  float real_facing = smoothstep(0.0f, 0.08f, min(dot(sd.Ng, L), dot(sd.N, L)));
 +  float blocked = (1.0f - open_light) * real_facing;
 +  float own = 0.0f;
  #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
@@ -6868,11 +7483,29 @@ index c4407a46988..b60c019f24c 100644
 +    if (is_hit && self_hit) {
 +      own = 1.0f;
 +    }
++    else {
++      /* The long ray takes big steps and walks past small things close by (an eyelid over an
++       * eye, the rim of an ear). A second, short ray looks at what is near. */
++      raycast_eval(kg,
++                   sd,
++                   sd.P + N * 0.003f,
++                   L,
++                   0.3f,
++                   false,
++                   is_hit,
++                   self_hit,
++                   hit_distance,
++                   hit_position,
++                   hit_normal);
++      if (is_hit && self_hit) {
++        own = 1.0f;
++      }
++    }
 +  }
    if (shadow_distance > 0.0f && nl > 0.0f) {
      /* The engine's own screen ray-cast, the one behind the Raycast node: it also tells whether
       * the hit is this object or another one. */
-@@ -347,9 +492,9 @@ void node_enso_shade_info(float3 light_dir,
+@@ -347,9 +513,9 @@ void node_enso_shade_info(float3 light_dir,
      }
    }
  #endif
@@ -6885,7 +7518,7 @@ index c4407a46988..b60c019f24c 100644
  }
  
  /* Ensō Stylized Highlight: a highlight that can be moved, stretched, split and squared. */
-@@ -398,6 +543,8 @@ void node_enso_light_rim(float3 light_dir,
+@@ -398,6 +564,8 @@ void node_enso_light_rim(float3 light_dir,
                           float softness,
                           float edge_px,
                           float3 N,
@@ -6894,7 +7527,7 @@ index c4407a46988..b60c019f24c 100644
                           [[resource_table]] KernelGlobals &kg,
                           ShadingData &sd,
                           float &rim)
-@@ -409,6 +556,57 @@ void node_enso_light_rim(float3 light_dir,
+@@ -409,6 +577,57 @@ void node_enso_light_rim(float3 light_dir,
    float r = enso_cel_step(1.0f - saturate(width), f, softness, edge_px);
    float gate = enso_cel_step(0.0f, dot(N, L), 0.2f, edge_px);
    rim = r * mix(1.0f, gate, saturate(light_side));
@@ -6952,7 +7585,7 @@ index c4407a46988..b60c019f24c 100644
  }
  
  /* Ensō Eye Parallax: slides the iris texture so it looks set back inside the eye. */
-@@ -425,8 +623,182 @@ void node_enso_eye_parallax(float3 vector,
+@@ -425,8 +644,182 @@ void node_enso_eye_parallax(float3 vector,
    float3 Vo = enso_cel_normalize((obm.model_inverse * float4(V, 0.0f)).xyz, float3(0.0f, -1.0f, 0.0f));
    float3 F = enso_cel_normalize(forward, float3(0.0f, -1.0f, 0.0f));
    float vf = max(dot(Vo, F), 0.2f);
@@ -7137,6 +7770,34 @@ index c4407a46988..b60c019f24c 100644
  }
  
  /* Ensō Light Select: direction, colour and power of one chosen light object. */
+@@ -471,6 +864,27 @@ void node_enso_light_select(float4x4 light_matrix,
+   }
+ }
+ 
++/* Ensō Light Controller: a light direction set by hand with an empty. No light is needed in the
++ * scene. */
++[[node]]
++void node_enso_light_controller(float4x4 empty_matrix,
++                                float has_empty,
++                                float toward_light,
++                                float3 &direction,
++                                float3 &position)
++{
++  /* Nothing chosen: light from straight above, so the material is not black. */
++  direction = float3(0.0f, 0.0f, 1.0f);
++  position = float3(0.0f);
++  if (has_empty > 0.5f) {
++    /* The arrow of an empty is its own +Z. The light travels along the arrow, like the line of
++     * a sun lamp, so the direction toward the light is the other way. */
++    float3 arrow = enso_cel_normalize(empty_matrix[2].xyz, float3(0.0f, 0.0f, 1.0f));
++    direction = (toward_light > 0.5f) ? arrow : -arrow;
++    position = empty_matrix[3].xyz;
++  }
++}
++
+ /* The active UV map as a plain vector. */
+ [[node]]
+ void node_enso_attribute_uv(float4 uv_attr, float3 &uv)
 diff --git a/source/blender/gpu/shaders/material/gpu_shader_material_enso_npr.bsl.hh b/source/blender/gpu/shaders/material/gpu_shader_material_enso_npr.bsl.hh
 index 475264d5be7..48186de808c 100644
 --- a/source/blender/gpu/shaders/material/gpu_shader_material_enso_npr.bsl.hh
@@ -7591,10 +8252,22 @@ index 9fe2dd39ae9..98a6e10b14f 100644
 +
  /* Matrices. */
 diff --git a/source/blender/makesrna/intern/rna_nodetree.cc b/source/blender/makesrna/intern/rna_nodetree.cc
-index 62a335eac20..ba30b9cd4da 100644
+index 62a335eac20..05750961d50 100644
 --- a/source/blender/makesrna/intern/rna_nodetree.cc
 +++ b/source/blender/makesrna/intern/rna_nodetree.cc
-@@ -6310,6 +6310,86 @@ static void def_sh_enso_hair_highlight(BlenderRNA * /*brna*/, StructRNA *srna)
+@@ -2785,6 +2785,11 @@ void rna_Node_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
+   BKE_main_ensure_invariants(*bmain, ntree->id);
+ }
+ 
++static bool rna_ShaderNodeEnsoLightController_object_poll(PointerRNA * /*ptr*/, PointerRNA value)
++{
++  return static_cast<Object *>(value.data)->type == OB_EMPTY;
++}
++
+ void rna_Node_update_relations(Main *bmain, Scene *scene, PointerRNA *ptr)
+ {
+   rna_Node_update(bmain, scene, ptr);
+@@ -6310,6 +6315,86 @@ static void def_sh_enso_hair_highlight(BlenderRNA * /*brna*/, StructRNA *srna)
    RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
  }
  
@@ -7681,11 +8354,73 @@ index 62a335eac20..ba30b9cd4da 100644
  static void def_sh_enso_light_select(BlenderRNA * /*brna*/, StructRNA *srna)
  {
    PropertyRNA *prop;
-@@ -11013,8 +11093,12 @@ static void rna_def_nodes(BlenderRNA *brna)
+@@ -6319,9 +6404,58 @@ static void def_sh_enso_light_select(BlenderRNA * /*brna*/, StructRNA *srna)
+   RNA_def_property_struct_type(prop, "Object");
+   RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
++  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_Light_object_poll");
++  RNA_def_property_ui_text(prop, "Light", "The light this material listens to");
++  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
++}
++
++static void def_sh_enso_parallax(BlenderRNA * /*brna*/, StructRNA *srna)
++{
++  PropertyRNA *prop;
++
++  prop = RNA_def_property(srna, "image", PROP_POINTER, PROP_NONE);
++  RNA_def_property_pointer_sdna(prop, nullptr, "id");
++  RNA_def_property_struct_type(prop, "Image");
++  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
++  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
++  RNA_def_property_ui_text(prop, "Height Image", "White is high, black is deep");
++  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
++
++  prop = RNA_def_property(srna, "silhouette", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1);
+   RNA_def_property_ui_text(
+-      prop, "Light", "The light this material listens to. An empty also works as a direction");
++      prop,
++      "Edge Silhouette",
++      "Cut the corners and borders of the mesh along the height, so the outline of the object "
++      "shows the depth. The node finds the edges of the mesh by itself. Connect Alpha to the "
++      "material's Alpha");
++  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
++}
++
++static void def_sh_enso_light_controller(BlenderRNA * /*brna*/, StructRNA *srna)
++{
++  PropertyRNA *prop;
++
++  prop = RNA_def_property(srna, "object", PROP_POINTER, PROP_NONE);
++  RNA_def_property_pointer_sdna(prop, nullptr, "id");
++  RNA_def_property_struct_type(prop, "Object");
++  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
++  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
++  RNA_def_property_pointer_funcs(
++      prop, nullptr, nullptr, nullptr, "rna_ShaderNodeEnsoLightController_object_poll");
++  RNA_def_property_ui_text(
++      prop,
++      "Empty",
++      "The empty that sets the light direction. The light shines the way its arrow points");
+   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update_relations");
++
++  prop = RNA_def_property(srna, "toward_light", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(prop, nullptr, "custom1", 1);
++  RNA_def_property_ui_text(
++      prop,
++      "Arrow Points At Light",
++      "The arrow points to where the light comes from, instead of the way the light shines");
++  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+ }
+ 
+ static void def_sh_vect_transform(BlenderRNA * /*brna*/, StructRNA *srna)
+@@ -11013,8 +11147,14 @@ static void rna_def_nodes(BlenderRNA *brna)
    define("ShaderNode", "ShaderNodeEnsoHairRing");
    define("ShaderNode", "ShaderNodeEnsoFaceMap");
    define("ShaderNode", "ShaderNodeEnsoLightSelect", def_sh_enso_light_select);
 -  define("ShaderNode", "ShaderNodeEnsoMask");
++  define("ShaderNode", "ShaderNodeEnsoLightController", def_sh_enso_light_controller);
++  define("ShaderNode", "ShaderNodeEnsoParallax", def_sh_enso_parallax);
 +  define("ShaderNode", "ShaderNodeEnsoMask", def_sh_enso_mask);
    define("ShaderNode", "ShaderNodeEnsoPartTags");
 +  define("ShaderNode", "ShaderNodeEnsoTag", def_sh_enso_tag);
@@ -7695,7 +8430,7 @@ index 62a335eac20..ba30b9cd4da 100644
    define("ShaderNode", "ShaderNodeEnsoHairHighlight", def_sh_enso_hair_highlight);
    define("ShaderNode", "ShaderNodeEnsoHairShadow");
    define("ShaderNode", "ShaderNodeEnsoShadeInfo");
-@@ -11024,7 +11108,7 @@ static void rna_def_nodes(BlenderRNA *brna)
+@@ -11024,7 +11164,7 @@ static void rna_def_nodes(BlenderRNA *brna)
    define("ShaderNode", "ShaderNodeEnsoScreenCurvature");
    define("ShaderNode", "ShaderNodeEnsoReflection");
    define("ShaderNode", "ShaderNodeEnsoBlur");
@@ -8038,11 +8773,15 @@ index 78c80e43040..a00113beee1 100644
        case ID_WO:
          add_output_type("ShaderNodeOutputWorld"_ustr);
 diff --git a/source/blender/nodes/shader/node_shader_register.cc b/source/blender/nodes/shader/node_shader_register.cc
-index 92212f4e2b6..c4bc3ba4291 100644
+index 92212f4e2b6..eef17e97412 100644
 --- a/source/blender/nodes/shader/node_shader_register.cc
 +++ b/source/blender/nodes/shader/node_shader_register.cc
-@@ -65,6 +65,10 @@ void register_shader_nodes()
+@@ -63,8 +63,14 @@ void register_shader_nodes()
+   register_node_type_sh_enso_hair_ring();
+   register_node_type_sh_enso_face_map();
    register_node_type_sh_enso_light_select();
++  register_node_type_sh_enso_light_controller();
++  register_node_type_sh_enso_parallax();
    register_node_type_sh_enso_mask();
    register_node_type_sh_enso_part_tags();
 +  register_node_type_sh_enso_tag();
@@ -8053,11 +8792,15 @@ index 92212f4e2b6..c4bc3ba4291 100644
    register_node_type_sh_enso_hair_shadow();
    register_node_type_sh_enso_shade_info();
 diff --git a/source/blender/nodes/shader/node_shader_register.hh b/source/blender/nodes/shader/node_shader_register.hh
-index 170a56ea645..03f6698dc6f 100644
+index 170a56ea645..fa7e73abc08 100644
 --- a/source/blender/nodes/shader/node_shader_register.hh
 +++ b/source/blender/nodes/shader/node_shader_register.hh
-@@ -61,6 +61,10 @@ void register_node_type_sh_enso_face_map();
+@@ -59,8 +59,14 @@ void register_node_type_sh_enso_face_shadow();
+ void register_node_type_sh_enso_hair_ring();
+ void register_node_type_sh_enso_face_map();
  void register_node_type_sh_enso_light_select();
++void register_node_type_sh_enso_light_controller();
++void register_node_type_sh_enso_parallax();
  void register_node_type_sh_enso_mask();
  void register_node_type_sh_enso_part_tags();
 +void register_node_type_sh_enso_tag();
@@ -8106,7 +8849,7 @@ index c3b0c85c8ec..f5f4f027df5 100644
      }
    }
 diff --git a/source/blender/nodes/shader/nodes/node_shader_enso_brush_normals.cc b/source/blender/nodes/shader/nodes/node_shader_enso_brush_normals.cc
-index 20c11e8d9c4..fa7f9ebc6d1 100644
+index 20c11e8d9c4..f4ae0c54b40 100644
 --- a/source/blender/nodes/shader/nodes/node_shader_enso_brush_normals.cc
 +++ b/source/blender/nodes/shader/nodes/node_shader_enso_brush_normals.cc
 @@ -186,6 +186,11 @@ static void node_declare(NodeDeclarationBuilder &b)
@@ -8135,7 +8878,7 @@ index 20c11e8d9c4..fa7f9ebc6d1 100644
                          GPU_kernel_globals(),
                          GPU_shading_data());
  }
-@@ -220,6 +227,7 @@ void register_node_type_sh_enso_painterly_normals()
+@@ -220,8 +227,188 @@ void register_node_type_sh_enso_painterly_normals()
    ntype.nclass = NODE_CLASS_OP_VECTOR;
    ntype.declare = file_ns::node_declare;
    ntype.gpu_fn = file_ns::node_gpu;
@@ -8143,8 +8886,189 @@ index 20c11e8d9c4..fa7f9ebc6d1 100644
    ntype.default_width = 170.0f;
    bke::node_register_type(ntype);
  }
+ 
++/* -------------------------------------------------------------------- Ensō Parallax */
++namespace nodes::node_shader_enso_parallax_cc {
++
++static void node_declare(NodeDeclarationBuilder &b)
++{
++  /* Needed for the panels below to be drawn. */
++  b.use_custom_socket_order();
++
++  b.add_output<decl::Vector>("Vector"_ustr)
++      .description("Connect this to the Vector of every Image Texture of the material");
++  b.add_output<decl::Float>("Height"_ustr).description("Height where the view lands");
++  b.add_output<decl::Float>("Alpha"_ustr)
++      .description("0 where the view passes an edge of the mesh, when Edge Silhouette is on. "
++                   "Connect it to Alpha");
++  b.add_output<decl::Float>("Shadow"_ustr)
++      .description("1 lit, 0 where a higher part blocks the light. Needs Light Direction");
++  b.add_output<decl::Vector>("Normal"_ustr).description("Normal of the height, like a bump map");
++
++  /* The height image and the Edge Silhouette switch. */
++  b.add_default_layout();
++
++  /* What you set every time. */
++  b.add_input<decl::Vector>("Vector"_ustr)
++      .hide_value()
++      .description("Texture coordinate of the surface. The UV map when nothing is connected");
++  b.add_input<decl::Float>("Depth"_ustr)
++      .default_value(0.05f)
++      .min(0.0f)
++      .max(10.0f)
++      .subtype(PROP_DISTANCE)
++      .description("How deep black sits below white, in real size");
++  b.add_input<decl::Float>("Tiling"_ustr)
++      .default_value(1.0f)
++      .min(0.001f)
++      .max(1000.0f)
++      .description("How many times the image repeats");
++
++  /* The rest is tucked away: the node works without touching any of it. */
++  PanelDeclarationBuilder &quality = b.add_panel("Quality"_ustr).default_closed(true);
++  quality.add_input<decl::Float>("Steps"_ustr)
++      .default_value(16.0f)
++      .min(2.0f)
++      .max(64.0f)
++      .description("More steps for deep or thin shapes, fewer for speed. The node "
++                   "already uses fewer when you look straight at the surface");
++
++  PanelDeclarationBuilder &light = b.add_panel("Light And Shadow"_ustr).default_closed(true);
++  light.add_input<decl::Vector>("Light Direction"_ustr)
++      .hide_value()
++      .description("Connect a light direction (Ensō Light Select or Light Direction "
++                   "Controller) to get the Shadow output: the height shading itself");
++  light.add_input<decl::Vector>("Normal"_ustr)
++      .hide_value()
++      .description("Surface normal to start from. The normal of the mesh when nothing is "
++                   "connected");
++
++  PanelDeclarationBuilder &range = b.add_panel("Height Range"_ustr).default_closed(true);
++  range.add_input<decl::Float>("Black Level"_ustr)
++      .default_value(0.0f)
++      .min(0.0f)
++      .max(1.0f)
++      .subtype(PROP_FACTOR)
++      .description("Image value that counts as the deepest point. Displacement maps often "
++                   "only use the middle greys: raise this to their darkest value");
++  range.add_input<decl::Float>("White Level"_ustr)
++      .default_value(1.0f)
++      .min(0.0f)
++      .max(1.0f)
++      .subtype(PROP_FACTOR)
++      .description("Image value that counts as the top of the surface");
++
++  PanelDeclarationBuilder &corners = b.add_panel("Corners"_ustr).default_closed(true);
++  corners.add_input<decl::Float>("Corner Joint"_ustr)
++      .default_value(0.0f)
++      .min(0.0f)
++      .max(1.0f)
++      .subtype(PROP_DISTANCE)
++      .description("With Edge Silhouette on: the height sinks into a joint this wide along every "
++                   "outward corner of the mesh, so two faces meet at the bottom of a joint and not "
++                   "in a straight cut through the pattern. The Height output is 0 inside it, to "
++                   "colour the joint. 0 is off");
++  corners.add_input<decl::Float>("Corner Round"_ustr)
++      .default_value(1.0f)
++      .min(0.0f)
++      .max(3.0f)
++      .description("With Edge Silhouette on: outward corners of the mesh are rounded, and the two faces "
++                   "melt into one surface there instead of meeting in a hard line. 1 rounds as far "
++                   "as the Depth, more gives a softer corner, 0 keeps it sharp");
++}
++
++static void node_buts(ui::Layout &layout, bContext *C, PointerRNA *ptr)
++{
++  /* The height image: white is high, black is deep. */
++  template_id(&layout, C, ptr, "image", "IMAGE_OT_new", "IMAGE_OT_open", nullptr);
++  layout.prop(ptr, "silhouette", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
++}
++
++static int node_gpu(GPUMaterial *mat,
++                    bNode *node,
++                    bNodeExecData * /*execdata*/,
++                    GPUNodeStack *in,
++                    GPUNodeStack *out)
++{
++  /* With the UV map itself as coordinate, the mesh can say how the coordinate of one face
++   * follows from its neighbour's across an edge (written by Ensō next to the edge data). */
++  const bool own_uv = !in[0].link;
++  if (!in[0].link) {
++    /* The UV map, like an Image Texture node. */
++    GPU_link(mat, "node_enso_attribute_uv", GPU_attribute(mat, CD_AUTO_FROM_NAME, ""), &in[0].link);
++  }
++  const float use_light = in[4].link ? 1.0f : 0.0f;
++  if (!in[5].link) {
++    GPU_link(mat, "world_normals_get", GPU_shading_data(), &in[5].link);
++  }
++  Image *ima = reinterpret_cast<Image *>(node->id);
++  if (ima == nullptr) {
++    return GPU_stack_link(mat, node, "node_enso_parallax_off", in, out);
++  }
++  const float silhouette = (node->custom1 & 1) ? 1.0f : 0.0f;
++  /* Distance to the sharp edges of the face and their angles, written to the mesh by Ensō
++   * (the Ensō Edge Lines data) when a material uses the silhouette. */
++  float none[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  GPUNodeLink *edge_d = (node->custom1 & 1) ? GPU_attribute(mat, CD_AUTO_FROM_NAME, "enso_edge_d") :
++                                              GPU_constant(none);
++  GPUNodeLink *edge_a = (node->custom1 & 1) ? GPU_attribute(mat, CD_AUTO_FROM_NAME, "enso_edge_a") :
++                                              GPU_constant(none);
++  const bool maps = (node->custom1 & 1) && own_uv;
++  const float use_maps = maps ? 1.0f : 0.0f;
++  GPUNodeLink *edge_m0 = maps ? GPU_attribute(mat, CD_AUTO_FROM_NAME, "enso_edge_m0") : GPU_constant(none);
++  GPUNodeLink *edge_m1 = maps ? GPU_attribute(mat, CD_AUTO_FROM_NAME, "enso_edge_m1") : GPU_constant(none);
++  GPUNodeLink *edge_m2 = maps ? GPU_attribute(mat, CD_AUTO_FROM_NAME, "enso_edge_m2") : GPU_constant(none);
++  GPUNodeLink *edge_m3 = maps ? GPU_attribute(mat, CD_AUTO_FROM_NAME, "enso_edge_m3") : GPU_constant(none);
++  GPUNodeLink *edge_t0 = maps ? GPU_attribute(mat, CD_AUTO_FROM_NAME, "enso_edge_t0") : GPU_constant(none);
++  GPUNodeLink *edge_t1 = maps ? GPU_attribute(mat, CD_AUTO_FROM_NAME, "enso_edge_t1") : GPU_constant(none);
++  GPUSamplerState sampler = GPUSamplerState::default_sampler();
++  sampler.filtering = GPU_SAMPLER_FILTERING_LINEAR | GPU_SAMPLER_FILTERING_MIPMAP;
++  sampler.extend_x = GPU_SAMPLER_EXTEND_MODE_REPEAT;
++  sampler.extend_yz = GPU_SAMPLER_EXTEND_MODE_REPEAT;
++  return GPU_stack_link(mat,
++                        node,
++                        "node_enso_parallax",
++                        in,
++                        out,
++                        GPU_constant(&silhouette),
++                        GPU_constant(&use_light),
++                        edge_d,
++                        edge_a,
++                        GPU_constant(&use_maps),
++                        edge_m0,
++                        edge_m1,
++                        edge_m2,
++                        edge_m3,
++                        edge_t0,
++                        edge_t1,
++                        GPU_kernel_globals(),
++                        GPU_shading_data(),
++                        GPU_image(mat, ima, nullptr, sampler));
++}
++
++}  // namespace nodes::node_shader_enso_parallax_cc
++
++void register_node_type_sh_enso_parallax()
++{
++  namespace file_ns = nodes::node_shader_enso_parallax_cc;
++  static bke::bNodeType ntype;
++  sh_node_type_base(&ntype, "ShaderNodeEnsoParallax"_ustr);
++  ntype.ui_name = "Ensō Parallax";
++  ntype.ui_description =
++      "Makes a height image look displaced without real displacement: bricks, tiles and "
++      "stones gain depth, hide each other as the view moves, shade themselves and can cut the "
++      "edge of the face. Connect its Vector to your Image Textures (EEVEE)";
++  ntype.nclass = NODE_CLASS_OP_VECTOR;
++  ntype.declare = file_ns::node_declare;
++  ntype.draw_buttons = file_ns::node_buts;
++  ntype.gpu_fn = file_ns::node_gpu;
++  ntype.default_width = 200.0f;
++  bke::node_register_type(ntype);
++}
++
+ }  // namespace blender
 diff --git a/source/blender/nodes/shader/nodes/node_shader_enso_cel.cc b/source/blender/nodes/shader/nodes/node_shader_enso_cel.cc
-index 8d14c8e83b4..38104654b1e 100644
+index 8d14c8e83b4..836ac542fce 100644
 --- a/source/blender/nodes/shader/nodes/node_shader_enso_cel.cc
 +++ b/source/blender/nodes/shader/nodes/node_shader_enso_cel.cc
 @@ -11,7 +11,12 @@
@@ -8822,6 +9746,73 @@ index 8d14c8e83b4..38104654b1e 100644
    b.add_output<decl::Vector>("Vector"_ustr)
        .description("Shifted coordinates for the iris texture");
  }
+@@ -1304,6 +1806,66 @@ static int node_gpu(GPUMaterial *mat,
+ 
+ }  // namespace nodes::node_shader_enso_light_select_cc
+ 
++/* -------------------------------------------------------------------- Ensō Light Controller */
++namespace nodes::node_shader_enso_light_controller_cc {
++
++static void node_declare(NodeDeclarationBuilder &b)
++{
++  b.add_output<decl::Vector>("Direction"_ustr)
++      .description(
++          "Direction toward the light, set by the empty. Connect it to the Light Direction of "
++          "Ensō Shade Info, Cel Bands, Face Shadow, Hair Ring, Stylized Highlight or Light Rim");
++  b.add_output<decl::Vector>("Position"_ustr).description("Where the empty is");
++}
++
++static void node_buts(ui::Layout &layout, bContext * /*C*/, PointerRNA *ptr)
++{
++  layout.prop(ptr, "object", ui::ITEM_R_SPLIT_EMPTY_NAME, "", ICON_EMPTY_SINGLE_ARROW);
++  layout.prop(ptr, "toward_light", ui::ITEM_R_SPLIT_EMPTY_NAME, std::nullopt, ICON_NONE);
++}
++
++static int node_gpu(GPUMaterial *mat,
++                    bNode *node,
++                    bNodeExecData * /*execdata*/,
++                    GPUNodeStack *in,
++                    GPUNodeStack *out)
++{
++  Object *ob = reinterpret_cast<Object *>(node->id);
++  float no_matrix[4][4] = {};
++  const float has_empty = ob ? 1.0f : 0.0f;
++  const float toward_light = (node->custom1 & 1) ? 1.0f : 0.0f;
++  GPUNodeLink *matrix = ob ? GPU_uniform(&ob->object_to_world()[0][0]) :
++                             GPU_uniform(&no_matrix[0][0]);
++  return GPU_stack_link(mat,
++                        node,
++                        "node_enso_light_controller",
++                        in,
++                        out,
++                        matrix,
++                        GPU_uniform(&has_empty),
++                        GPU_uniform(&toward_light));
++}
++
++}  // namespace nodes::node_shader_enso_light_controller_cc
++
++void register_node_type_sh_enso_light_controller()
++{
++  namespace file_ns = nodes::node_shader_enso_light_controller_cc;
++  static bke::bNodeType ntype;
++  sh_node_type_base(&ntype, "ShaderNodeEnsoLightController"_ustr);
++  ntype.ui_name = "Ensō Light Direction Controller";
++  ntype.ui_description =
++      "A light direction you aim by hand: pick an empty and the shading follows where its arrow "
++      "points, like a sun. No light is needed in the scene, so it works indoors and never changes "
++      "when the real lights move (EEVEE)";
++  ntype.nclass = NODE_CLASS_INPUT;
++  ntype.declare = file_ns::node_declare;
++  ntype.draw_buttons = file_ns::node_buts;
++  ntype.gpu_fn = file_ns::node_gpu;
++  ntype.default_width = 210.0f;
++  bke::node_register_type(ntype);
++}
++
+ void register_node_type_sh_enso_light_select()
+ {
+   namespace file_ns = nodes::node_shader_enso_light_select_cc;
 diff --git a/source/blender/nodes/shader/nodes/node_shader_enso_curvature.cc b/source/blender/nodes/shader/nodes/node_shader_enso_curvature.cc
 index 8a0b5fe71a7..c2de992ae89 100644
 --- a/source/blender/nodes/shader/nodes/node_shader_enso_curvature.cc
