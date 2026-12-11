@@ -276,7 +276,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/dmg"
           mv "$APP" "$RUNNER_TEMP/dmg/"
           ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
-          hdiutil create -volname "Enso Engine 1.2.4" -srcfolder "$RUNNER_TEMP/dmg" -ov -format UDZO "$RUNNER_TEMP/EnsoEngine-1.2.4-macos-arm64.dmg"
+          hdiutil create -volname "Enso Engine 1.2.5" -srcfolder "$RUNNER_TEMP/dmg" -ov -format UDZO "$RUNNER_TEMP/EnsoEngine-1.2.5-macos-arm64.dmg"
           ls -la "$RUNNER_TEMP"
 
       - name: Keep the logs
@@ -297,4 +297,4 @@ jobs:
           name: EnsoEngine-macos-arm64
           retention-days: 5
           compression-level: 0
-          path: ${{ runner.temp }}/EnsoEngine-1.2.4-macos-arm64.dmg
+          path: ${{ runner.temp }}/EnsoEngine-1.2.5-macos-arm64.dmg
