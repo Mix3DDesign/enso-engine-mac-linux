@@ -34,6 +34,22 @@ git clone -q --depth 1 --branch v9.1.0 https://github.com/NVIDIA/optix-dev.git /
   || git clone -q --depth 1 https://github.com/NVIDIA/optix-dev.git /opt/optix
 test -f /opt/optix/include/optix.h
 
+# DLSS headers (published by NVIDIA) for the Cycles viewport denoiser. Headers only: the DLSS files
+# themselves come with the NVIDIA driver, nothing from NVIDIA is put in the download. Same SDK commit
+# as the Windows build. Only the engine needs them.
+DLSS_FLAG=""
+if [ "$KIND" = "main" ]; then
+  if git clone -q --filter=blob:none --no-checkout https://github.com/NVIDIA/DLSS.git /opt/dlss \
+     && git -C /opt/dlss sparse-checkout set --no-cone /include/ \
+     && git -C /opt/dlss checkout -q 9981c6350dc58c0ce21f024fd65e31e851c31689 \
+     && test -f /opt/dlss/include/nvsdk_ngx.h; then
+    DLSS_FLAG="-DWITH_DLSS=ON -DDLSS_SDK_ROOT=/opt/dlss"
+    echo "DLSS HEADERS $(ls /opt/dlss/include | wc -l) files"
+  else
+    echo "DLSS headers not found, building without DLSS"
+  fi
+fi
+
 GPU_FLAGS=""
 if [ "$KIND" = "nvidia" ]; then
   dnf config-manager --add-repo http://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
@@ -87,9 +103,9 @@ mkdir -p /w/build
 cd /w/build
 cmake -G Ninja -DCMAKE_MAKE_PROGRAM=/usr/local/bin/ninja -C /w/src/build_files/cmake/config/blender_release.cmake \
   -DCMAKE_BUILD_TYPE=Release -DWITH_COMPILER_CCACHE=ON -DWITH_GHOST_WAYLAND_APP_ID=enso-engine \
-  -DOPTIX_ROOT_DIR=/opt/optix -DWITH_CYCLES_PARALLEL_DEVICE_KERNEL_BUILD=ON $GPU_FLAGS /w/src > /w/configure_log.txt 2>&1 \
+  -DOPTIX_ROOT_DIR=/opt/optix -DWITH_CYCLES_PARALLEL_DEVICE_KERNEL_BUILD=ON $GPU_FLAGS $DLSS_FLAG /w/src > /w/configure_log.txt 2>&1 \
   || { tail -60 /w/configure_log.txt; exit 1; }
-grep -i -E "optix|cuda|hip|oneapi" /w/configure_log.txt | head -20
+grep -i -E "optix|cuda|hip|oneapi|dlss" /w/configure_log.txt | head -20
 echo "CYCLES GPU SETTINGS"
 grep -E "^(WITH_CYCLES_(CUDA_BINARIES|HIP_BINARIES|ONEAPI_BINARIES|DEVICE_[A-Z]+)|CUDA_NVCC_EXECUTABLE|HIP_HIPCC_EXECUTABLE|OPTIX_INCLUDE_DIR|CYCLES_(CUDA|HIP)_BINARIES_ARCH)[:A-Z_]*=" CMakeCache.txt || true
 ccache -M 4G > /dev/null
