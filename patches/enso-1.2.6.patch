@@ -255940,7 +255940,7 @@ index 18f1bc26d19..403a67feef9 100644
  class NODE_MT_gn_texture_base(node_add_menu.NodeMenu):
      bl_label = "Texture"
 diff --git a/scripts/startup/bl_ui/node_add_menu_shader.py b/scripts/startup/bl_ui/node_add_menu_shader.py
-index a2c501f9968..1d9fecd2031 100644
+index a2c501f9968..19a36cc98c0 100644
 --- a/scripts/startup/bl_ui/node_add_menu_shader.py
 +++ b/scripts/startup/bl_ui/node_add_menu_shader.py
 @@ -543,11 +543,22 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
@@ -256031,7 +256031,7 @@ index a2c501f9968..1d9fecd2031 100644
          self.node_operator(layout, "ShaderNodeEnsoCelBands", poll=eevee, icon_value=ic("cel"))
          self.node_operator(layout, "ShaderNodeEnsoSmoothNormals", poll=eevee, icon_value=ic("normals"))
          self.node_operator(layout, "ShaderNodeEnsoFaceShadow", poll=eevee, icon_value=ic("face"))
-@@ -591,28 +615,84 @@ class NODE_MT_shader_node_npr_base(node_add_menu.NodeMenu):
+@@ -591,28 +615,90 @@ class NODE_MT_shader_node_npr_base(node_add_menu.NodeMenu):
          self.node_operator(layout, "ShaderNodeEnsoHairRing", poll=eevee, icon_value=ic("hair"))
          self.node_operator(layout, "ShaderNodeEnsoHairShadow", poll=eevee, icon_value=ic("hair"))
          self.node_operator(layout, "ShaderNodeEnsoHairHighlight", poll=eevee, icon_value=ic("hairhi"))
@@ -256053,8 +256053,14 @@ index a2c501f9968..1d9fecd2031 100644
 +        ic = enso_icons.get
 +        layout = self.layout
 +        eevee = object_eevee_shader_nodes_poll(context)
-+        # The sky is the one node here that also works in the World.
-+        sky = eevee or (world_shader_nodes_poll(context) and eevee_shader_nodes_poll(context))
++        # The sky is the one node here that also works in the World. It comes with the Ensō NPR Pack
++        # (Anime Sky Pro 2 is built on it), so without an unlocked pack it is not in the menu.
++        try:
++            from bl_operators import enso_dlc
++            sky_pack = enso_dlc.has_pack()
++        except Exception:
++            sky_pack = False
++        sky = sky_pack and (eevee or (world_shader_nodes_poll(context) and eevee_shader_nodes_poll(context)))
 +        if not sky:
 +            _enso_eevee_only(layout, eevee, context)
          self.node_operator(layout, "ShaderNodeEnsoLightSelect", poll=eevee, icon_value=ic("lightselect"))
@@ -256125,7 +256131,7 @@ index a2c501f9968..1d9fecd2031 100644
          layout.separator()
          self.draw_assets_for_catalog(layout, self.bl_label)
  
-@@ -639,7 +719,8 @@ class NODE_MT_shader_node_all_base(node_add_menu.NodeMenu):
+@@ -639,7 +725,8 @@ class NODE_MT_shader_node_all_base(node_add_menu.NodeMenu):
          self.draw_menu(layout, "Texture")
          self.draw_menu(layout, "Utilities")
          layout.separator()
@@ -256135,7 +256141,7 @@ index a2c501f9968..1d9fecd2031 100644
          self.draw_root_assets(layout)
          layout.separator()
          self.draw_menu(layout, "Group")
-@@ -660,6 +741,10 @@ add_menus = {
+@@ -660,6 +747,10 @@ add_menus = {
      "NODE_MT_category_shader_text": NODE_MT_shader_node_text_base,
      "NODE_MT_category_shader_utilities": NODE_MT_shader_node_utilities_base,
      "NODE_MT_category_shader_npr": NODE_MT_shader_node_npr_base,
@@ -256146,7 +256152,7 @@ index a2c501f9968..1d9fecd2031 100644
      "NODE_MT_shader_node_add_all": NODE_MT_shader_node_all_base,
  }
  add_menus = node_add_menu.generate_menus(
-@@ -683,6 +768,10 @@ swap_menus = {
+@@ -683,6 +774,10 @@ swap_menus = {
      "NODE_MT_shader_node_text_swap": NODE_MT_shader_node_text_base,
      "NODE_MT_shader_node_utilities_swap": NODE_MT_shader_node_utilities_base,
      "NODE_MT_shader_node_npr_swap": NODE_MT_shader_node_npr_base,
