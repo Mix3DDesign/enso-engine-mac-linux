@@ -250248,10 +250248,10 @@ index de26d236cf6..ab6a89ebba5 100644
      VIEWLAYER_PT_enso_passes,
 diff --git a/scripts/startup/bl_operators/enso_texture_editor.py b/scripts/startup/bl_operators/enso_texture_editor.py
 new file mode 100644
-index 00000000000..95203000e12
+index 00000000000..9d76bd89c79
 --- /dev/null
 +++ b/scripts/startup/bl_operators/enso_texture_editor.py
-@@ -0,0 +1,5575 @@
+@@ -0,0 +1,5632 @@
 +# Ensō Stylized Texture Editor
 +# Copyright (C) Mix 3D Design
 +bl_info = {
@@ -253664,6 +253664,52 @@ index 00000000000..95203000e12
 +    return None
 +
 +
++DRAFT_FOR = "enso_tex_draft_for"    # on a texture graph: the object it was made for, until Apply To Object puts it on one
++
++
++def _on_some_object(tree):
++    """True when Apply To Object has put this texture on a material."""
++    name = tree.name
++    return any(mat.get("enso_tex_tree") == name for mat in bpy.data.materials)
++
++
++def draft_of_object(ob):
++    """A texture made or opened in the editor while this object was selected that is not on any object yet
++    (Apply To Object was not pressed). Clicking the object again brings it back to the editor."""
++    if ob is None:
++        return None
++    for tree in bpy.data.node_groups:
++        if tree.bl_idname == TREE and tree.get(DRAFT_FOR) == ob.name and not _on_some_object(tree):
++            return tree
++    return None
++
++
++_draft_checked = {}   # editor -> (texture, object) already looked at
++
++
++def _note_draft(key, tree, ob):
++    """The editor shows a texture while an object without one of its own is selected (New, a material preset or a
++    texture picked from the list): it becomes that object's draft, so clicking the object again brings it back."""
++    mark = (tree.name, ob.name)
++    if _draft_checked.get(key) == mark:
++        return
++    try:
++        if bpy.app.is_job_running('RENDER'):
++            return                      # nothing is written while a render runs
++    except Exception:
++        pass
++    _draft_checked[key] = mark
++    owner = tree.get(DRAFT_FOR)
++    if owner == ob.name or (owner and owner in bpy.data.objects):
++        return                          # already this object's draft, or the draft of another object that still exists
++    if _on_some_object(tree) or tree_of_object(ob) is not None:
++        return
++    for other in bpy.data.node_groups:      # one draft per object: the newest one
++        if other != tree and other.bl_idname == TREE and other.get(DRAFT_FOR) == ob.name:
++            del other[DRAFT_FOR]
++    tree[DRAFT_FOR] = ob.name
++
++
 +_synced = {}
 +_last_shown = {}      # window -> (graph shown, object it was shown for)
 +
@@ -253672,8 +253718,9 @@ index 00000000000..95203000e12
 +    """Click an object and the Texture Editor shows the graph of its texture, or an empty editor when the
 +    object has none, ready for New or a material preset (unless the editor is pinned). What you make or pick
 +    in the editor stays until you click another object, so New, a preset or a texture picked from the list
-+    can then be put on the object with Apply To Object. Each editor remembers which object it last
-+    followed, so an editor that was opened later still catches up."""
++    can then be put on the object with Apply To Object. Until then it is that object's draft: clicking the
++    object again brings it back. Each editor remembers which object it last followed, so an editor that was
++    opened later still catches up."""
 +    try:
 +        ob = bpy.context.view_layer.objects.active
 +    except Exception:
@@ -253714,11 +253761,15 @@ index 00000000000..95203000e12
 +            if cur is not None:
 +                _last_shown[wkey] = (cur.name, _synced.get(key, pick))
 +            if _synced.get(key) == pick:
++                if cur is not None and ob is not None:
++                    _note_draft(key, cur, ob)
 +                continue                        # the same object as before: keep what the editor shows
 +            _synced[key] = pick
 +            if tree is False:
 +                tree = tree_of_object(ob)
-+            if cur != tree:                     # None for an object without a stylized texture: an empty editor
++                if tree is None:
++                    tree = draft_of_object(ob)
++            if cur != tree:                     # None for an object without a stylized texture or draft: an empty editor
 +                sp.node_tree = tree
 +                area.tag_redraw()
 +            _last_shown[win.as_pointer()] = (tree.name, pick) if tree is not None else None
@@ -254368,6 +254419,9 @@ index 00000000000..95203000e12
 +    def execute(self, context):
 +        ob = context.view_layer.objects.active
 +        tree = tree_of_object(ob)
++        draft = tree is None
++        if draft:
++            tree = draft_of_object(ob)
 +        if tree is None:
 +            self.report({'WARNING'}, "%s has no stylized texture. Pick one from the Materials menu, then press Apply To Object" % ob.name)
 +            return {'CANCELLED'}
@@ -254384,6 +254438,8 @@ index 00000000000..95203000e12
 +        if not done:
 +            self.report({'WARNING'}, "Open a Stylized Texture Editor first (editor type menu)")
 +            return {'CANCELLED'}
++        if draft:
++            self.report({'INFO'}, "%s is not on %s yet. Press Apply To Object to put it on" % (tree.name, ob.name))
 +        return {'FINISHED'}
 +
 +
@@ -254964,6 +255020,7 @@ index 00000000000..95203000e12
 +    _baked.clear()
 +    _seen.clear()
 +    _synced.clear()
++    _draft_checked.clear()
 +    _sticker_px.clear()
 +    _decal_state["sig"] = None
 +    for tree in bpy.data.node_groups:
